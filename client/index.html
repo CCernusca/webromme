@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebRomme</title>
+  <link rel="stylesheet" href="css/style.css">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>WebRomme</h1>
+    <span id="connection-status" class="status" hidden></span>
+  </header>
+
+  <div id="notice" class="notice" role="alert" hidden></div>
+
+  <main>
+    <!-- Main screen -->
+    <section data-screen="main" class="card">
+      <label for="name-input">Your name</label>
+      <input id="name-input" type="text" maxlength="24" autocomplete="nickname" placeholder="Name">
+      <div class="row">
+        <button id="host-button" class="primary">Host game</button>
+        <button id="join-button">Join game</button>
+      </div>
+    </section>
+
+    <!-- Join screen -->
+    <section data-screen="join" class="card" hidden>
+      <form id="join-form">
+        <label for="code-input">Session code</label>
+        <input id="code-input" class="code-input" type="text" maxlength="8" autocomplete="off"
+               autocapitalize="characters" spellcheck="false" placeholder="ABC123">
+        <div class="row">
+          <button type="submit" class="primary">Join</button>
+          <button type="button" id="join-back-button">Back</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Game preparation screen (lobby) -->
+    <section data-screen="lobby" class="card" hidden>
+      <div class="session-code">
+        <span>Session code</span>
+        <strong id="lobby-code"></strong>
+        <button id="copy-code-button" class="small">Copy</button>
+      </div>
+
+      <h2>Players</h2>
+      <ul id="lobby-players" class="players"></ul>
+
+      <h2>Settings</h2>
+      <div class="settings">
+        <label for="decks-input">Number of decks</label>
+        <input id="decks-input" type="number" min="1" max="4" step="1">
+        <label for="hand-size-input">Starting hand size</label>
+        <input id="hand-size-input" type="number" min="1" max="30" step="1">
+      </div>
+      <p id="lobby-hint" class="hint"></p>
+
+      <div class="row">
+        <button id="start-button" class="primary">Start game</button>
+        <button id="lobby-leave-button">Leave</button>
+      </div>
+    </section>
+
+    <!-- Game view (placeholder until the game mechanics exist) -->
+    <section data-screen="game" class="card" hidden>
+      <h2>Game <span id="game-code" class="muted"></span></h2>
+      <p>Turn <strong id="game-turn"></strong> · current player: <strong id="game-current"></strong></p>
+      <ul id="game-players" class="players"></ul>
+      <p class="hint">The game table is not implemented yet.</p>
+      <div class="row">
+        <button id="game-leave-button">Leave game</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

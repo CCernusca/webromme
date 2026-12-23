@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "webromme-server",
+  "main": "src/index.js",
+  "compatibility_date": "2026-06-01",
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "SESSIONS", "class_name": "SessionRoom" }]
+  },
+  // SQLite-backed Durable Objects are required on the Workers Free plan.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SessionRoom"] }],
+  "vars": {
+    // Comma separated list of origins that may use the API (the GitHub Pages
+    // site and local development servers). "*" allows every origin.
+    "ALLOWED_ORIGINS": "https://ccernusca.github.io,http://localhost:8080,http://127.0.0.1:8080"
+  }
+}
