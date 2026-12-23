@@ -2,7 +2,7 @@
 
 This document describes the technical implementation of WebRomme. Concept, rules and usage are described in [README.md](README.md).
 
-**Status:** session setup and state synchronization are implemented. The game mechanics (shuffling, dealing, melds, move validation, turn end) are not implemented yet; they plug into the game module described in [Game module](#game-module-the-seam-for-the-game-mechanics).
+**Status:** complete first version: session setup, state synchronization and the game mechanics (shuffling, dealing, melds, move validation, drawing, restoring, turn end, end of game).
 
 ## Table of contents
 
@@ -17,13 +17,15 @@ This document describes the technical implementation of WebRomme. Concept, rules
    5. [WebSockets with the Hibernation API](#websockets-with-the-hibernation-api)
    6. [Synchronization model](#synchronization-model)
    7. [Lifecycle, timeouts and cleanup (alarms)](#lifecycle-timeouts-and-cleanup-alarms)
-   8. [Game module: the seam for the game mechanics](#game-module-the-seam-for-the-game-mechanics)
-5. [Client](#client)
-6. [Protocol reference](#protocol-reference)
-7. [Algorithms](#algorithms)
-8. [Security considerations](#security-considerations)
-9. [Testing](#testing)
-10. [Setup guide](#setup-guide)
+   8. [Game module](#game-module)
+5. [Rules module](#rules-module)
+6. [Client](#client)
+   1. [Game view and drag and drop](#game-view-and-drag-and-drop)
+7. [Protocol reference](#protocol-reference)
+8. [Algorithms](#algorithms)
+9. [Security considerations](#security-considerations)
+10. [Testing](#testing)
+11. [Setup guide](#setup-guide)
 
 ---
 
@@ -34,8 +36,11 @@ This document describes the technical implementation of WebRomme. Concept, rules
 ┌──────────────────────────────┐   HTTPS   ┌──────────────────────────────────────┐
 │ index.html + ES modules      │ ───────▶  │ Worker (src/index.js)                │
 │  main.js   UI / rendering    │  POST     │  routing, CORS, origin check,        │
-│  net.js    HTTP + WebSocket  │           │  session code validation             │
-│  protocol.js (shared)        │   WSS     │        │ idFromName(code)            │
+│  game-view.js table, hand,   │           │  session code validation             │
+│     drag and drop            │           │                                      │
+│  net.js    HTTP + WebSocket  │           │                                      │
+│  protocol.js, rules.js       │   WSS     │        │ idFromName(code)            │
+│     (shared with the server) │           │        │                             │
 │                              │ ◀──────▶  │        ▼                             │
 └──────────────────────────────┘           │ SessionRoom Durable Object           │
                                            │  (one instance per session code)     │
@@ -56,31 +61,34 @@ Why Durable Objects: a Durable Object is a single-threaded instance with its own
 
 ```
 client/                      static web app (deployed to GitHub Pages)
-  index.html                 all screens: main, join, lobby, game (placeholder)
+  index.html                 all screens: main, join, lobby, game
   css/style.css              styles (light/dark via prefers-color-scheme)
-  js/protocol.js             SHARED: codes, limits, validation, message/error/close codes
+  js/protocol.js             SHARED: codes, limits, validation, message/error/close codes, game actions
+  js/rules.js                SHARED: card encoding, set/run validation, table geometry
   js/config.js               server URL resolution
   js/net.js                  HTTP API calls, SessionConnection (WebSocket + reconnect)
-  js/main.js                 UI controller and rendering
+  js/main.js                 UI controller: screens, lobby, notices
+  js/game-view.js            game screen: table and hand rendering, drag and drop
 server/                      Cloudflare Worker
   wrangler.jsonc             Worker + Durable Object config, migrations, vars
   package.json               scripts: dev, deploy, test, test:e2e
   src/index.js               Worker entry: routing, CORS, origin check
   src/session-room.js        SessionRoom Durable Object
-  src/game.js                game module (turn order now; rules later)
-  test/unit.test.js          unit tests (protocol, game module), plain Node
+  src/game.js                game module: dealing, turns, actions, end of game
+  test/unit.test.js          unit tests: protocol, plain Node
+  test/game.test.js          unit tests: rules module and game module, plain Node
   test/e2e.test.js           end-to-end tests against a running server
 .github/workflows/pages.yml  deploys client/ to GitHub Pages
 ```
 
 ## Shared protocol module
 
-`client/js/protocol.js` is the single source of truth for everything client and server must agree on:
+`client/js/protocol.js` (together with `client/js/rules.js`, see [Rules module](#rules-module)) is the single source of truth for everything client and server must agree on:
 
 - session code alphabet, length, pattern, generator, normalizer
 - limits (players, name length, decks, hand size, message size)
 - settings validation (`checkSettingsShape`, `checkStartConditions`, `maxHandSize`)
-- message types (`ClientMsg`, `ServerMsg`), `Phase`, `ErrorCode` + `ErrorText`, `CloseCode`, `CloseReason`
+- message types (`ClientMsg`, `ServerMsg`), game actions (`GameAction`), `Phase`, `ErrorCode` + `ErrorText`, `CloseCode`, `CloseReason`
 
 The browser loads it as a native ES module. The Worker imports it with a relative path (`../../client/js/protocol.js`); wrangler bundles the Worker with esbuild, so the file ends up in the Worker bundle. One file, no duplication, no shared package. The price: the module must be dependency-free and use only APIs that exist in both environments (Web Crypto `crypto.getRandomValues`, no DOM, no Node APIs).
 
@@ -185,7 +193,7 @@ WebRomme uses **server-authoritative state with snapshot broadcasting**:
 3. If it is accepted, the state is changed, `rev` is incremented, and the state is persisted (`commit()`).
 4. Every authenticated socket then gets
    - `session {session}`: the **public snapshot** (players with connection status, host, phase, settings, public game view), the same for everybody, and
-   - `game {rev, game}`: the **private view** for that player (later: their hand). Only that player's socket receives it.
+   - `game {rev, game}`: the **private view** for that player (their hand; for the current player also the working table). Only that player's socket receives it.
 
 Why full snapshots instead of deltas or operation logs:
 
@@ -195,7 +203,7 @@ Why full snapshots instead of deltas or operation logs:
 
 **Revisions.** `rev` grows strictly. The client ignores `session`/`game` messages with a lower `rev` than the last one it saw. Messages on one WebSocket arrive in order, so this only matters across reconnects; it keeps the protocol safe if ordering ever changes. The private `game` message is sent right after the `session` message of the same revision.
 
-**Optimistic UI** (planned for the game table): during a turn, the current player's client will change its table locally for smooth drag-and-drop and only send intents for meaningful steps. The server's snapshot always wins.
+**No optimistic state.** Every drag and drop is one action that the server validates; the client changes nothing locally. To avoid a visible jump during the round trip, the dragged "ghost" stays where it was dropped until the next snapshot or error arrives (see [Game view](#game-view-and-drag-and-drop)). On Cloudflare the round trip is usually well under 100 ms, so this feels immediate.
 
 ### Lifecycle, timeouts and cleanup (alarms)
 
@@ -217,7 +225,7 @@ Rules:
 |-----------|--------|
 | Non-host leaves (`leave`) in the lobby | seat removed, snapshot broadcast, socket closed `4004` |
 | Host leaves in the lobby | session closed (`HOST_LEFT`): without the host the lobby cannot be configured or started |
-| Player leaves during the game | removed from the turn order (`game.removePlayer`); if the host left, the next player in turn order becomes host; with fewer than 2 players left the session closes (`ABANDONED`) |
+| Player leaves during the game | removed from the turn order (`game.removePlayer`), their cards are shuffled back into the stack; if it was their turn, the table is reset to the start of the turn and the next player's turn begins; if the host left, the next player in turn order becomes host; with fewer than 2 players left the session closes (`ABANDONED`) |
 | Non-host disconnects in the lobby | seat kept for **60 s** (`LOBBY_GRACE_MS`) so a reload or a short network loss does not cost the seat; then removed |
 | Host disconnects in the lobby / anybody disconnects during the game | seat kept; reconnecting with the token resumes it |
 | No authenticated socket for **10 min** (`ABANDON_AFTER_MS`) | session closed (`ABANDONED`) |
@@ -235,21 +243,108 @@ Closing a session (`closeSession`) sends `closed {reason, ...}` to every socket,
 
 **Session codes on create.** The client generates the code (as in the flowchart) and `POST`s it. `create` fails with `SESSION_EXISTS` if the Durable Object already has a state; the client then generates a new code and tries again (up to 5 times). Because every Durable Object is single-threaded, two hosts that pick the same code at the same moment cannot both win: the second `create` sees the state of the first.
 
-### Game module: the seam for the game mechanics
+### Game module
 
-`server/src/game.js` holds the game rules as **pure functions over plain JSON**:
+`server/src/game.js` holds the Rommé rules as **pure functions over plain JSON**. `SessionRoom` never looks inside `game`: it persists it, calls the views when broadcasting, and turns `GameError`s into `error` messages. Because the functions are pure, the rules are unit-tested in plain Node without the Cloudflare runtime.
 
 | Function | Purpose |
 |----------|---------|
-| `createGame({playerIds, hostId, settings})` | initial state. Now: turn order (host first, then join order), `currentIndex`, `turn`. Later: shuffled stack, dealt hands, empty table |
-| `publicView(game)` | what everybody sees: turn order, current player, turn number (later: table, stack size, hand sizes) |
-| `privateView(game, playerId)` | what only this player sees (later: their hand). Now `{}` |
-| `applyAction(game, playerId, action)` | applies an intent; returns `{game, gameOver?}` or throws `GameError(code)`. Must **not mutate** its input, so a rejected action leaves the state untouched |
-| `removePlayer(game, playerId)` | takes a leaving player out of the turn order and keeps the current player stable |
+| `createGame({playerIds, hostId, settings, randomInt?})` | shuffles `decks × 52` cards, deals the hands, sets the turn order (host first, then join order) and starts turn 1 |
+| `publicView(game)` | what everybody sees (see below) |
+| `privateView(game, playerId)` | the player's hand; for the current player also the working table, `playedCount` and `drawnCard` |
+| `applyAction(game, playerId, action)` | applies one game action; returns `{game, gameOver?}` or throws `GameError(code)` |
+| `removePlayer(game, playerId)` | takes a leaving player out of the game |
 
-`SessionRoom` never looks inside `game`. It persists it, calls the views when broadcasting, and turns `GameError`s into `error` messages. Now `applyAction` checks the turn (`NOT_YOUR_TURN`) and otherwise answers `NOT_IMPLEMENTED`. Because the functions are pure, the game mechanics can be developed and unit-tested in plain Node without the Cloudflare runtime. If `applyAction` returns `gameOver: {winnerId}`, the session is closed with reason `GAME_OVER` and the winner id. This announces the winner and removes the code, as in the flowchart.
+#### Game state
 
-`removePlayer` keeps the current player stable: if the leaving player comes before the current one in turn order, `currentIndex` moves back by one. If the current player leaves, the next player in turn order (wrapping around) becomes current.
+```js
+{
+  settings: { decks: 2, handSize: 13 },
+  turnOrder: ["host-id", "p2", "p3"],   // host first, then join order
+  currentIndex: 0,                       // index into turnOrder
+  turn: 1,
+  stack: [17, 80, 3, ...],               // card ids; top of the stack = last element
+  hands: { "host-id": [5, 61, ...], ... },
+  table: [ { id: "m3", x: 120, y: 40, cards: [6, 7, 8] }, ... ],  // the WORKING table
+  nextMeldId: 4,
+  turnStart: { table: [...], hand: [...] },  // snapshot at the start of the turn = the COMMITTED table
+  drawn: null | cardId,                  // card drawn this turn
+  passes: 0                              // consecutive turns without playing or drawing (empty stack)
+}
+```
+
+Cards are integers (see [Rules module](#rules-module)), melds are ordered card lists with a position in logical table units, and meld ids are strings from a counter (`m1`, `m2`, …) so a client can address a meld in an action.
+
+**Working table and committed table.** The current player changes `table` freely during their turn. `turnStart` is a deep copy of the table and of the current player's hand, taken when the turn starts. It serves two purposes:
+
+1. **Restore table** copies it back: `table = turnStart.table`, `hand = turnStart.hand + [drawn]` (a drawn card cannot be undone).
+2. It is the **committed table** that all other players see (`publicView().table`). The flowchart updates the other players' table view only after a successful End turn; this way, half-finished rearrangements are never shown, and an invalid intermediate table never leaves the current player's screen.
+
+**Public view:** `turnOrder`, `currentPlayerId`, `turn`, the committed `table`, `stackCount`, `handCounts` (for the current player: hand size at turn start + a drawn card, so cards they are trying out are not counted as played before the turn ends), `drawn` (bool) and `passes`. The stack order and the hands are never part of it.
+
+**Played cards** are counted without extra bookkeeping: `playedCount = |turnStart.hand| + (drawn ? 1 : 0) − |hand|`. This works because cards can only go from the hand to the table, never back (except with Restore, which resets the count to 0).
+
+#### Actions
+
+`applyAction` first checks the turn (`NOT_YOUR_TURN`), then works on a `structuredClone` of the state. A rejected action therefore leaves the stored state untouched, even if the error is only found halfway through (e.g. a card was already taken out of its meld when the target turns out to be invalid).
+
+| `action.type` | Payload | Checks | Effect |
+|---------------|---------|--------|--------|
+| `play` | `{cardId, meldId, index}` or `{cardId, x, y}` | nothing drawn this turn (`ALREADY_DRAWN`); card in hand (`CARD_NOT_IN_HAND`); meld exists (`MELD_NOT_FOUND`); `0 ≤ index ≤ length`; meld stays consistent (`CARD_DOES_NOT_FIT`) | card moves from hand into the meld at `index`, or becomes a new single-card meld at `(x, y)` |
+| `moveCard` | same targets as `play` | card on the table (`CARD_NOT_ON_TABLE`); target is not its own meld (`BAD_ACTION`); target check as for `play` | card taken out of its meld (a run splits, see below), then placed like in `play` |
+| `moveMeld` | `{meldId, x, y}` | meld exists; numeric coordinates | meld moves; position clamped to the table |
+| `draw` | `{}` | not drawn yet (`ALREADY_DRAWN`); no card played (`ALREADY_PLAYED`); stack not empty (`STACK_EMPTY`) | top card → hand; `drawn = card` |
+| `restore` | `{}` | – | working table and hand reset to `turnStart` (drawn card kept) |
+| `endTurn` | `{}` | played or drawn, or stack empty (`MUST_PLAY_OR_DRAW`); every meld complete (`TABLE_INVALID`) | see below |
+
+All coordinates are clamped to the table (`clampPosition`) so a meld always lies completely on the table; malformed input (non-numbers, unknown types) gives `BAD_ACTION`.
+
+**Either play or draw.** The README rule "a player either plays cards or draws one card" is enforced on both sides: `play` is refused after `draw`, and `draw` is refused after a `play`. After drawing, the player can still *rearrange* the table (`moveCard`, `moveMeld`), as long as it is valid at the end.
+
+**Keeping the meld positions stable.** Inserting a card at index 0 moves the meld's `x` one card step to the left, and taking the first card out moves it one step to the right. The cards that were already there stay where they are on the screen. When a run splits, the right part becomes a new meld exactly where its cards were.
+
+**End turn:**
+
+1. `pass = playedCount == 0 && drawn == null`. A pass is only allowed when the stack is empty; otherwise `MUST_PLAY_OR_DRAW`.
+2. Every meld must be complete (consistent and ≥ 3 cards); otherwise `TABLE_INVALID`. The client shows its message ("Please finish your move …"), as the flowchart's "Query player to finish their move".
+3. Hand empty → **game over**, the current player wins. The working table is published first (`commitTurn`), so everybody sees the final table.
+4. `passes = pass ? passes + 1 : 0`. If `passes ≥ number of players`, every player has passed in a row with an empty stack: the game can no longer progress. It ends, and the players with the **fewest cards** win (several in case of a tie). Without this rule, a game with an empty stack where nobody can play would never end.
+5. Otherwise the next player in turn order becomes current, `turn + 1`, and a new `turnStart` snapshot is taken.
+
+`applyAction` returns `gameOver: {winnerIds}`. `SessionRoom` commits the final state (broadcast), then closes the session with `closed {reason: "GAME_OVER", winnerIds}`: the winner is announced and the session code is removed, as in the flowchart.
+
+**Leaving.** `removePlayer(game, playerId, randomInt?)` removes the player from the turn order and puts **their cards back into the stack**. If it was their turn, their uncommitted changes are undone first, exactly like Restore table (`table = turnStart.table`, `hand = turnStart.hand + [drawn]`), so the cards they had played this turn and a drawn card go back too. Then the stack is **shuffled as a whole** with Fisher–Yates (`shuffle([...stack, ...hand])`). Putting the cards only on top or at the bottom would tell the other players which cards they are going to draw. No card is lost or duplicated: stack + hands + table always hold every card id exactly once (checked by unit tests). If it was their turn, the next player's turn then starts with a new snapshot. If the leaving player came before the current player in turn order, `currentIndex` moves back by one so the current player stays the same. `passes` is reset, because the number of players changed.
+
+## Rules module
+
+`client/js/rules.js` is shared like `protocol.js`: the server enforces the rules with it, and the client uses the same functions to check a drop *before* sending it (immediate feedback, green/red outline while dragging) and for layout and hit-testing.
+
+**Card encoding.** A card is an integer `id ∈ [0, decks · 52)`:
+
+```
+deck = ⌊id / 52⌋          which physical deck (only for uniqueness)
+suit = ⌊(id mod 52) / 13⌋ 0..3 → ♠ ♥ ♦ ♣
+rank = id mod 13 + 1      1 = ace, 2..10, 11 = J, 12 = Q, 13 = K
+```
+
+Ids are unique even when several decks contain the "same" card, so every card can be followed exactly (no duplicates, no lost cards; a unit test checks that stack + hands always hold every id exactly once). Integers keep the state and the messages small.
+
+**Melds.** A meld is an ordered list of card ids.
+
+- `isSet(cards)`: 1–4 cards, all the same rank, all suits different.
+- `isRun(cards)`: 1–13 cards, all the same suit, each card's rank the cyclic successor of the previous one (`nextRank`: A→2→…→K→A), **in list order**. See [Algorithms](#algorithms).
+- `meldKind(cards)`: `"single"` (1 card), `"set"`, `"run"` or `null`. A meld with 2 or more cards cannot be both a set and a run (a set needs equal ranks, a run consecutive ones).
+- **Consistent** = `meldKind != null`, i.e. the meld can still become a valid set or run. **Complete** = consistent and at least `MIN_MELD_SIZE = 3` cards.
+
+**The table invariant.** Every meld on the table is always consistent: `play`/`moveCard` only insert a card where `canInsert` (= the result is consistent) holds, and taking a card out never makes a meld inconsistent:
+
+- Out of a set: the rest is still the same rank with different suits.
+- Out of either end of a run: the rest is still consecutive.
+- Out of the middle of a run: the run would have a gap, so `removeCardAt` **splits** it into two runs.
+
+So the only thing that can be wrong with the table at the end of a turn is a meld with fewer than 3 cards. That is exactly what End turn checks, and what the client marks with a dashed red outline. This invariant is also why "Is meld set or run → is card valid at position in set/run" from the flowchart is one check: the kind of a 2+ card meld follows from its cards, and a single card or a pair can still grow either way.
+
+**Table geometry.** The table has a fixed logical size of `1200 × 720` units; a card is `60 × 84`, with a gap of 4 (`CARD_STEP = 64`). Card *i* of a meld at `(x, y)` is drawn at `x + i · CARD_STEP`. The server stores positions in these units and clamps them (`clampPosition`). Every client draws the same layout and only scales it to its screen. `insertionIndex(meldX, n, px)` turns a pointer x-position into the insertion index (see [Algorithms](#algorithms)).
 
 ## Client
 
@@ -260,9 +355,34 @@ Plain HTML, CSS and native ES modules, no framework and no build step.
   - `hostSession(name)`: generates a code, `POST /api/sessions/:code`, retries with a new code on `SESSION_EXISTS`.
   - `joinSession(code, name)`: `POST /api/sessions/:code/players`.
   - `SessionConnection` (an `EventTarget`) wraps the WebSocket: it sends `auth` on open, pings every 25 s, ignores stale revisions, emits `status | welcome | session | game | error | closed`, and **reconnects automatically** with exponential backoff and full jitter (see [Algorithms](#algorithms)). Close codes `4001–4005` are terminal: no reconnect, a `closed` event instead.
-- **`main.js`**: screens (`main`, `join`, `lobby`, `game`) are `<section data-screen>` elements that are hidden or shown. Rendering is a pure function of the last snapshot (`render()` → `renderLobby`/`renderGame`), so the UI always matches the server. The lobby shows the code (with a copy button), the players with connection status and host/you tags, and the settings: editable for the host, read-only for others. A setting is sent on `change`; a field the host is editing is not overwritten by incoming snapshots. The start button is disabled with the reason as a hint while `checkStartConditions` fails. The game screen is a placeholder that shows turn order and current player.
-- **Persistence in the browser:** `sessionStorage["webromme.seat"] = {code, playerId, token}` (per tab, so a reload resumes the seat), `localStorage["webromme.name"]` (the last used name).
+- **`main.js`**: screens (`main`, `join`, `lobby`, `game`) are `<section data-screen>` elements that are hidden or shown. Rendering is a pure function of the last snapshot (`render()` → `renderLobby`/`renderGame`), so the UI always matches the server. The lobby shows the code (with a copy button), the players with connection status and host/you tags, and the settings: editable for the host, read-only for others. A setting is sent on `change`; a field the host is editing is not overwritten by incoming snapshots. The start button is disabled with the reason as a hint while `checkStartConditions` fails. The game screen is delegated to `game-view.js`. Errors are shown as a floating toast (`#notice`, hidden after 6 s) that never shifts the layout, which matters while a card is being dragged. On `closed` with reason `GAME_OVER` the client stays on the game screen and shows the winner over the final table; every other `closed` returns to the main screen with a message.
+- **Persistence in the browser:** `sessionStorage["webromme.seat"] = {code, playerId, token}` (per tab, so a reload resumes the seat), `localStorage["webromme.name"]` (the last used name), `localStorage["webromme.sort"]` (hand sort order).
 - **Escaping:** player names are untrusted input and are only inserted with `textContent` / text nodes, never with `innerHTML`.
+
+### Game view and drag and drop
+
+`client/js/game-view.js` (`createGameView({send, notify})` → `{render, reject, showGameOver, reset}`) renders the game screen from `{session, game, you}`:
+
+- **Which table?** The current player renders the working table from their private view (`game.table`); everybody else renders the committed table from the public view (`session.game.table`).
+- **Table:** a `<div>` with the fixed logical size `1200 × 720` CSS pixels, in which melds and cards are absolutely positioned in logical units. It is scaled with `transform: scale(s)`, where `s = min(1, available width / 1200, (viewport height − 330 px) / 720)`, but at least 0.35. That way table, controls and hand fit on the screen at the same time. The felt (`#table-wrap`) is sized to the scaled table, so every visible spot is a valid drop position. Scaling with a transform keeps every coordinate in logical units; only the pointer position has to be converted: `logical = (clientX − tableRect.left) / s`.
+- **Hand:** a wrapping row of cards, sorted on the client by suit then rank, or by rank then suit (the server keeps the hand in the order in which the cards were dealt or drawn). The card just drawn is highlighted (`drawnCard`).
+- **Controls:** the stack button is enabled only if drawing is allowed (`!drawn && playedCount == 0 && stackCount > 0`), Restore and End turn only for the current player; a status line explains the next step.
+
+**Drag and drop** uses **Pointer Events** on `document` (`pointerdown/move/up/cancel`): one code path for mouse, pen and touch (`touch-action: none` on cards keeps touch drags from scrolling the page). The flowchart's branches map to this:
+
+| Press on | Mode | Drop → action |
+|----------|------|---------------|
+| hand card | card | on/next to a meld → `play {meldId, index}`; empty spot → `play {x, y}`; outside the table → back |
+| table card in a 1-card meld ("not in meld") | card | on a meld → `moveCard {meldId, index}`; empty spot → `moveMeld` (the loose card just moves) |
+| table card in a meld, **single** press | meld | `moveMeld {x, y}` |
+| table card in a meld, **double** press | card | on a meld → `moveCard {meldId, index}`; empty spot → `moveCard {x, y}` |
+
+- **Double press** = a second `pointerdown` on the same card within 400 ms of the first. This works the same for mouse and touch, unlike the `dblclick` event.
+- **Click vs. drag.** A drag only starts after the pointer has moved 5 px (`DRAG_THRESHOLD_PX`), so the first press of a double press does not start a meld drag.
+- **Ghost.** When the drag starts, the element is cloned into a `position: fixed` ghost that follows the pointer (`translate(…) scale(s)`), and the original is hidden. The ghost is always drawn at table scale (also for hand cards), so it looks exactly like the card will look after the drop. The grab offset is stored in logical units, so the card lands exactly where the ghost was. For hand cards (drawn at the logical size of 60 CSS px) the factor is `CARD_WIDTH / rect.width`, for table elements it is `1 / s`.
+- **Hit test** (`meldAt`): the topmost meld whose box, widened by one card step to the left and right and by a quarter card height up and down, contains the pointer. Dropping next to a meld's end therefore appends to it. The dragged card's own meld is excluded.
+- **Insertion index** from the pointer's logical x (`insertionIndex`), checked with `canInsert` on the client. If the card does not fit, the drop is cancelled locally with a message and nothing is sent. While dragging, the meld under the pointer gets a green (`drop-ok`) or red (`drop-bad`) outline.
+- **Rendering during a drag** is postponed (snapshots can arrive at any time), so the DOM under the pointer never changes. After a drop that sends an action, the ghost stays where it was dropped until the next `render()` (new snapshot, or `reject()` after an `error`), at most 3 s. Rejected or cancelled drops simply render the last server state, which puts the card back where it was.
 
 ## Protocol reference
 
@@ -275,7 +395,7 @@ All WebSocket messages are JSON objects with a `type` field. The only exceptions
 | `auth` | `{token}` | first message | `INVALID_TOKEN` (+ close 4001) |
 | `settings` | `{settings: {decks, handSize}}` | host, lobby | `NOT_HOST`, `WRONG_PHASE`, `INVALID_SETTINGS` |
 | `start` | `{}` | host, lobby | `NOT_HOST`, `WRONG_PHASE`, `NOT_ENOUGH_PLAYERS`, `SETTINGS_DO_NOT_WORK_OUT` |
-| `action` | `{action}` | playing | `WRONG_PHASE`, `NOT_YOUR_TURN`, `NOT_IMPLEMENTED`, later rule errors |
+| `action` | `{action: {type, ...}}`, see [Actions](#actions) | playing | `WRONG_PHASE`, `NOT_YOUR_TURN`, `BAD_ACTION`, `CARD_NOT_IN_HAND`, `CARD_NOT_ON_TABLE`, `MELD_NOT_FOUND`, `CARD_DOES_NOT_FIT`, `ALREADY_DRAWN`, `ALREADY_PLAYED`, `STACK_EMPTY`, `MUST_PLAY_OR_DRAW`, `TABLE_INVALID` |
 | `leave` | `{}` | always | – |
 
 Every message may carry `ref` (any JSON value); error replies echo it back.
@@ -286,11 +406,11 @@ Every message may carry `ref` (any JSON value); error replies echo it back.
 |--------|---------|------|
 | `welcome` | `{you, session}` | after a successful `auth` |
 | `session` | `{session}` | after every state change |
-| `game` | `{rev, game}` | after every change during the game; private view |
+| `game` | `{rev, game: {hand, table?, playedCount?, drawnCard?}}` | after every change during the game; private view (`table`, `playedCount` and `drawnCard` only for the current player) |
 | `error` | `{code, message, ref?}` | a request was rejected |
-| `closed` | `{reason, winnerId?}` | the session ended (`HOST_LEFT`, `ABANDONED`, `EXPIRED`, `GAME_OVER`); the socket is closed next |
+| `closed` | `{reason, winnerIds?}` | the session ended (`HOST_LEFT`, `ABANDONED`, `EXPIRED`, `GAME_OVER`); the socket is closed next |
 
-Public `session` object: `{protocol, code, phase, rev, hostId, settings, players: [{id, name, connected}], game: publicView | null}`. It never contains tokens or token hashes.
+Public `session` object: `{protocol, code, phase, rev, hostId, settings, players: [{id, name, connected}], game: publicView | null}`, with `publicView = {turnOrder, currentPlayerId, turn, table, stackCount, handCounts, drawn, passes}`. It never contains tokens, token hashes, hands or the stack order.
 
 **Close codes:** `4001` invalid token · `4002` replaced by a newer connection · `4003` session closed / not found · `4004` left / removed · `4005` authentication timeout. Any other code (e.g. `1006` after a network loss) → the client reconnects.
 
@@ -299,6 +419,14 @@ Public `session` object: `{protocol, code, phase, rev, hostId, settings, players
 **Session code generation (rejection sampling).** Alphabet: `23456789ABCDEFGHJKMNPQRSTUVWXYZ`. That is 31 characters, without `0 O 1 I L`, which are easy to confuse when a code is read aloud or typed. Length 6 → 31⁶ ≈ 887 million codes. Random bytes come from `crypto.getRandomValues`. Mapping a byte with `byte % 31` would be biased (256 is not a multiple of 31, so the first 8 characters would be slightly more likely). Bytes ≥ 248 (= 256 − 256 mod 31) are therefore thrown away, and the rest are mapped with `% 31`, which gives a uniform distribution. On average 3 % of the bytes are thrown away; the generator draws 12 bytes per round and repeats until it has 6 characters. Collisions between live sessions are very unlikely (with 10,000 live sessions about 1 in 89,000 per new code) and are handled by the create–retry loop anyway.
 
 **Reconnect: exponential backoff with full jitter.** Attempt *n* waits `random(0, min(10 s, 0.5 s · 2ⁿ⁻¹))`. The cap keeps a recovering client responsive; the jitter spreads out reconnects of many clients after a server restart (no "thundering herd"). The attempt counter is reset by a successful `welcome`, not by `open`, so a server that accepts sockets but rejects them right away still backs off.
+
+**Shuffling: Fisher–Yates with a CSPRNG.** For `i = n−1 … 1`: pick `j` uniformly from `[0, i]` and swap `a[i]`, `a[j]`. Every one of the `n!` orders is equally likely if `j` is uniform. `j` comes from `cryptoRandomInt(i + 1)`: 32-bit values from `crypto.getRandomValues`, with **rejection sampling** (values ≥ `2³² − (2³² mod n)` are drawn again), so `value mod n` has no bias. `Math.random` is not used; the shuffle runs on the server, so clients cannot predict or influence the stack. Dealing gives one card at a time to each player in turn order from the top of the stack (the end of the array, `pop()`, O(1)).
+
+**Run check with cyclic ranks.** Ranks form a cycle of length 13: `nextRank(r) = (r mod 13) + 1` (A=1 → 2, …, Q=12 → K=13, K=13 → A=1). A list of cards is a run if all suits are equal and `rank(cᵢ) = nextRank(rank(cᵢ₋₁))` for every *i* ≥ 1. One pass, O(n). This makes A 2 3, Q K A and K A 2 valid without treating the ace specially. A run is limited to 13 cards: the 14th card in a cycle of 13 would repeat the rank of the first one. Because a run has a direction (list order), A K Q is not a run, and inserting at a position only accepts the predecessor of the first card (front) or the successor of the last card (end); for example, an ace fits after Q K, and a king fits before A 2.
+
+**Insertion index.** For a pointer at logical x-position `px` over a meld at `meldX` with `n` cards, the index is the number of cards whose center (`meldX + i · CARD_STEP + CARD_WIDTH / 2`) lies left of the pointer: `index = clamp(⌈(px − meldX − CARD_WIDTH/2) / CARD_STEP⌉, 0, n)`. Dropping on the left half of a card inserts before it, on the right half after it.
+
+**Splitting runs.** `removeCardAt(cards, k)` returns `left = cards[0..k)` and `right = cards(k..n)` if the meld is a run and `0 < k < n−1`. Otherwise it returns the remaining cards as one meld. Both parts of a split run are consecutive again, so the table invariant holds.
 
 **Start condition.** A game can start when there are 2–8 players and `decks · 52 − players · handSize ≥ 1`, i.e. after dealing there is at least one card left on the draw stack. `maxHandSize(decks, players) = min(30, ⌊(decks · 52 − 1) / players⌋)` gives the largest valid hand size; the lobby uses it as the input's `max`. Ranges: decks 1–4, hand size 1–30.
 
@@ -317,10 +445,10 @@ Public `session` object: `{protocol, code, phase, rev, hostId, settings, players
 
 | Suite | Command (in `server/`) | Needs | Covers |
 |-------|------------------------|-------|--------|
-| Unit | `npm test` | Node ≥ 22 | code generator (validity, bias rejection, uniformity), normalizer, name cleaning, settings and start conditions, game module (turn order, turn check, `removePlayer`) |
-| End-to-end | `npm run test:e2e` | running `npm run dev` | create, code collision, join, name de-duplication, auth, host-only checks, settings sync, start conditions, start, joining a running game is rejected, turn check, `NOT_IMPLEMENTED`, `ping`/`pong`, replacing a connection, leave → close, host leaving the lobby, guest leaving the lobby, invalid code/name/origin/token, WebSocket to a missing session |
+| Unit | `npm test` | Node ≥ 22 | **protocol:** code generator (validity, bias rejection, uniformity), normalizer, name cleaning, settings and start conditions. **Rules:** card encoding, sets (incl. same suit from two decks), runs (ace low/high, wrap-around K A 2, all 13 ranks, no 14th card, order, gaps), meld kinds, insertion, splitting, insertion index. **Game:** shuffle, dealing (every card exactly once), views (no hands in public), turn check, immutability of `applyAction`, playing a set and winning, cards that do not fit, draw rules, restore (drawn card kept), moving table cards and splitting, passing and stalemate, clamping, players leaving (table undone, hand and drawn card shuffled back into the stack, no card lost or duplicated) |
+| End-to-end | `npm run test:e2e` | running `npm run dev` | create, code collision, join, name de-duplication, auth, host-only checks, settings sync, start conditions, start, dealing (stack and hand counts), private views (own hand only, working table only for the current player), joining a running game is rejected, turn check, `BAD_ACTION` with `ref`, draw and `ALREADY_DRAWN`, end turn → next player, `MUST_PLAY_OR_DRAW`, play → working table vs. committed table seen by the other player, `TABLE_INVALID`, restore, `ping`/`pong`, replacing a connection, leave → close, host leaving the lobby, guest leaving the lobby, invalid code/name/origin/token, WebSocket to a missing session |
 
-`WEBROMME_SERVER=https://… npm run test:e2e` runs the end-to-end tests against a deployed Worker (requests without `Origin` are allowed). The timeouts (auth timeout, 60 s lobby grace period) have been checked by hand against `wrangler dev`; they are not part of the automated suite because they take more than a minute.
+`WEBROMME_SERVER=https://… npm run test:e2e` runs the end-to-end tests against a deployed Worker (requests without `Origin` are allowed). The timeouts (auth timeout, 60 s lobby grace period) have been checked by hand against `wrangler dev`; they are not part of the automated suite because they take more than a minute. The drag-and-drop UI was checked by hand in Chrome with two tabs: playing from the hand into a new meld and onto a meld's end, a refused drop, moving a meld, taking a card out of a run by double press (the run splits), Restore, drawing, End turn (the other tab sees the table only after it), and the game-over screen after a stalemate.
 
 ## Setup guide
 
@@ -406,3 +534,4 @@ Check it: `curl https://webromme-server.<your-subdomain>.workers.dev/api/health`
 | Lobby hangs on "Connecting…" / "Reconnecting…" | WebSocket blocked (proxy) or wrong server URL; the browser's network tab shows the `/ws` request |
 | "Your seat in this session is no longer valid." | the session was closed or the seat expired (lobby grace period); host or join again |
 | Deploy error about Durable Objects on the Free plan | the migration must use `new_sqlite_classes` (as configured) |
+| Old UI or errors after a client deploy | GitHub Pages lets browsers cache files for up to 10 minutes, so for a short time an old and a new module can be mixed. Reload the page with the cache bypassed (Ctrl+F5 / Cmd+Shift+R). Deploy the server first when the protocol changes |

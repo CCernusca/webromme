@@ -124,11 +124,152 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .hint { margin: 0; color: var(--muted); font-size: 0.9rem; }
 .muted { color: var(--muted); font-weight: normal; }
 
+/* Floating toast: never shifts the layout (important while dragging cards). */
 .notice {
-  max-width: 32rem;
-  margin: 1rem auto 0;
+  position: fixed;
+  top: 3.75rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1500;
+  max-width: min(36rem, calc(100vw - 2rem));
   padding: 0.6rem 0.9rem;
   border: 1px solid var(--danger);
   border-radius: 0.4rem;
+  background: var(--card);
   color: var(--danger);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.25);
 }
+
+/* ------------------------------------------------------------------------ */
+/* Game                                                                     */
+/* ------------------------------------------------------------------------ */
+
+:root {
+  --felt: #2f6b4a;
+  --felt-border: #24533a;
+  --card-bg: #fdfdfb;
+  --card-fg: #1b1f24;
+  --card-red: #c62828;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --felt: #1f4a33;
+    --felt-border: #173826;
+    --card-bg: #e9e9e4;
+  }
+}
+
+main.wide { max-width: 78rem; }
+
+.game { display: flex; flex-direction: column; gap: 0.75rem; user-select: none; }
+
+.game-bar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+
+.game-players { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.game-players li {
+  display: flex; align-items: center; gap: 0.4rem;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  background: var(--card);
+}
+.game-players li::before { content: ""; width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--muted); }
+.game-players li.connected::before { background: var(--ok); }
+.game-players li.current { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); font-weight: 600; }
+.game-players .tag { font-size: 0.75rem; color: var(--muted); font-weight: normal; }
+
+.game-controls { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.game-status { flex: 1 1 16rem; }
+
+.stack { display: inline-flex; align-items: center; gap: 0.5rem; }
+.stack-cards {
+  width: 1rem; height: 1.35rem;
+  border-radius: 0.2rem;
+  background: repeating-linear-gradient(45deg, #2b4c7e, #2b4c7e 3px, #3a63a3 3px, #3a63a3 6px);
+  box-shadow: 2px 2px 0 var(--border), 4px 4px 0 var(--border);
+}
+
+.table-wrap {
+  position: relative;
+  box-sizing: border-box;
+  margin: 0 auto;
+  overflow: hidden;
+  border-radius: 0.75rem;
+  background: var(--felt);
+  border: 2px solid var(--felt-border);
+}
+/* Fixed logical size (rules.js TABLE_WIDTH x TABLE_HEIGHT), scaled by JS. */
+.table { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+
+.meld {
+  position: absolute;
+  height: 84px;
+  border-radius: 6px;
+}
+.meld.incomplete { outline: 3px dashed var(--card-red); outline-offset: 3px; }
+.meld.drop-ok { outline: 3px solid #8bd88f; outline-offset: 3px; }
+.meld.drop-bad { outline: 3px solid var(--card-red); outline-offset: 3px; }
+
+.playing-card {
+  position: absolute;
+  top: 0;
+  width: 60px;
+  height: 84px;
+  border-radius: 6px;
+  background: var(--card-bg);
+  color: var(--card-fg);
+  border: 1px solid #b9bcc2;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.35);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-family: Georgia, "Times New Roman", serif;
+  user-select: none;
+  touch-action: none;
+}
+.playing-card.red { color: var(--card-red); }
+.playing-card .rank { font-size: 22px; font-weight: 700; line-height: 1; }
+.playing-card .suit { font-size: 26px; line-height: 1.1; }
+.playing-card.draggable { cursor: grab; }
+
+.hand-bar { display: flex; align-items: center; gap: 0.75rem; }
+.hand-bar h2 { margin: 0; }
+
+.hand {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 96px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--card);
+}
+.hand .playing-card { position: relative; }
+.hand .playing-card.new { box-shadow: 0 0 0 3px var(--accent); }
+
+.ghost {
+  position: fixed !important;
+  left: 0 !important;
+  top: 0 !important;
+  margin: 0;
+  z-index: 1000;
+  pointer-events: none;
+  transform-origin: 0 0;
+  opacity: 0.9;
+  cursor: grabbing;
+}
+.ghost.playing-card, .ghost .playing-card { box-shadow: 0 6px 14px rgb(0 0 0 / 0.4); }
+
+.game-over {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(0 0 0 / 0.45);
+  z-index: 2000;
+}
+.game-over .card { max-width: 24rem; text-align: center; }

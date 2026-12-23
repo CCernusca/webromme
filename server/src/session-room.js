@@ -246,7 +246,9 @@ export class SessionRoom extends DurableObject {
     }
     s.game = result.game;
     await this.commit();
-    if (result.gameOver) await this.closeSession(CloseReason.GAME_OVER, { winnerId: result.gameOver.winnerId });
+    // The final table was broadcast by commit(); then the winner is announced
+    // and the session code is removed (flowchart: end of game).
+    if (result.gameOver) await this.closeSession(CloseReason.GAME_OVER, { winnerIds: result.gameOver.winnerIds });
   }
 
   async onDisconnect(ws) {

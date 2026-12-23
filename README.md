@@ -5,7 +5,7 @@ WebRomme is a true cloud multiplayer implementation of the card game **Rommé** 
 - **Client:** a static web app hosted on **GitHub Pages**. No installation, no account — open the page and play.
 - **Server:** a **Cloudflare Worker** with one **Durable Object** per session. It registers sessions and synchronizes game state between all connected clients.
 
-> **Project status:** session setup (host, join, lobby, settings, start) and real-time state sync are implemented. The game mechanics (dealing, table, melds, turns) are not implemented yet; after the start, the game screen shows only the turn order and the current player.
+> **Project status:** playable. Session setup (host, join, lobby, settings), real-time sync and the full game (dealing, drag-and-drop table, sets and runs, drawing, restoring, turn validation, end of game) are implemented.
 
 > Detailed technical documentation (data model, sync protocol, algorithms) lives in [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -53,14 +53,17 @@ Key ideas:
 
 WebRomme follows the common Rummy table rules:
 
-- **Melds** are groups of cards placed on the table. There are two kinds:
-  - **Set** — cards of the same rank in different suits (e.g. 7♠ 7♥ 7♦).
-  - **Run** — consecutive ranks of the same suit (e.g. 4♣ 5♣ 6♣ 7♣).
+- **Melds** are groups of at least 3 cards placed on the table. There are two kinds:
+  - **Set** — 3 or 4 cards of the same rank, each in a different suit (e.g. 7♠ 7♥ 7♦). With several decks, two cards of the same suit (7♥ 7♥) never go into the same set.
+  - **Run** — 3 to 13 consecutive ranks of the same suit, in order (e.g. 4♣ 5♣ 6♣ 7♣). Runs **loop over the ace**: after the king comes the ace, then the 2, so A 2 3, Q K A and K A 2 3 are all runs. A run cannot repeat a rank, so it has at most 13 cards.
 - The game is played with one or more standard 52-card decks (♠ ♥ ♦ ♣, ranks 2–10, J, Q, K, A). **No jokers.**
-- On their turn a player either **plays cards** from their hand onto the table, or **draws one card** from the stack. Drawing is allowed once per turn.
+- On their turn a player either **plays cards** from their hand onto the table, or **draws one card** from the stack. Drawing is allowed once per turn. After drawing, no more cards can be played from the hand that turn, but the table can still be rearranged. After playing a card, drawing is only possible again after **Restore table**.
+- Cards on the table belong to everybody: the current player may rearrange any meld, but cards never go from the table back into a hand.
+- **Empty stack:** when there is nothing left to draw, a player who cannot (or does not want to) play may end their turn without playing: they **pass**. If every player passes in a row, the game cannot go on and ends: the player(s) with the **fewest cards** in hand win.
 - There is **no point system**: no minimum value for a first lay-down and no card values. Only the number of cards counts.
 - At the end of the turn **every card on the table must be part of a valid meld**.
 - The first player to get rid of **all cards in their hand** wins. There is **no scoring**: the game ends with that win, and no points are counted for the other players.
+- If a player leaves a running game, their cards are **shuffled back into the stack**. If it was their turn, their unfinished changes to the table are undone first, so the cards they had put on the table (and a card they drew) go back into the stack as well.
 
 ## Application flow
 
@@ -118,13 +121,24 @@ Any player can **Leave** the lobby. If the host leaves, the session is closed fo
 ### 5. Game start
 
 1. The **game view** is shown to all players.
-2. A **shuffled card stack** is generated.
+2. A **shuffled card stack** is generated (`decks × 52` cards).
 3. A starting **hand is dealt out to each player**.
-4. The **host becomes the first current player**.
+4. The **host becomes the first current player**; the others follow in the order in which they joined.
+
+#### The game screen
+
+| Area | Content |
+|------|---------|
+| Player bar | all players in turn order with the number of cards in their hand; the current player is highlighted, a green dot marks connected players |
+| Controls | **Stack** (number of cards left; click to draw), **Restore table**, **End turn**, and a status line saying what to do next |
+| Game table | the green felt with all melds. It scales to the window, and every player sees the same layout |
+| Your hand | your cards. **Sort: suit / rank** switches the order (it is remembered). A card you just drew is highlighted |
+
+**What the others see.** While a player is busy, the others see the table as it was at the start of that turn, and that player's hand count from the start of the turn (plus a drawn card). Only when the turn ends successfully is the new table shown to everybody, as in the flowchart ("Update table view for all players"). The current player sees their own changes right away. Reloading the page during a turn keeps them: the working table is stored on the server.
 
 ### 6. Playing a turn
 
-Only the current player can act. During the turn they may repeat any of the following actions in any order until they press **End turn**:
+Only the current player can act. During the turn they may repeat any of the following actions in any order until they press **End turn**. Drag and drop works with mouse, pen and touch.
 
 #### Drag a card from the hand
 
@@ -132,11 +146,13 @@ The player clicks and drags a card from their hand, then releases it:
 
 - **Released outside the game table** → the card snaps back to its original position.
 - **Released on the table but not on a meld** → the card is placed on the table at the cursor position, by itself (starting a new meld).
-- **Released on a meld** → the targeted position inside the meld is determined from the cursor position, and the card is validated:
+- **Released on a meld** (or just next to one of its ends) → the targeted position inside the meld is determined from the cursor position, and the card is validated. While dragging, the meld under the cursor shows a green outline if the card fits at that position and a red one if it does not:
   - the meld is a **set** → is the card valid at that position in the set?
   - the meld is a **run** → is the card valid at that position in the run?
   - **valid** → the card is inserted into the meld at that position.
-  - **invalid** → the card snaps back to its original position.
+  - **invalid** → the card snaps back to its original position, and a message says that it does not fit.
+
+  The check accepts any meld that can *still become* a valid set or run: a card may join a single card or a pair as long as the result could still grow into a set or a run (7♥ next to 7♠ starts a set, 8♥ next to 7♥ starts a run, but 7♥ next to 8♠ is refused). Melds with fewer than 3 cards get a dashed red outline until they are complete.
 
 #### Drag a card on the table
 
@@ -144,15 +160,15 @@ The player clicks and drags a card that is already on the table:
 
 - **Card is not part of a meld** (a loose card) → it is dragged and dropped like a card from the hand (see above).
 - **Card is part of a meld:**
-  - **Double-click** then drag → the card is taken out of the meld and dropped like a card from the hand. This is always allowed; the meld it leaves behind may be invalid for the moment, because the table only has to be valid when the turn ends.
+  - **Double-click** then drag (press the card twice quickly and drag on the second press) → the card is taken out of the meld and dropped like a card from the hand. This is always allowed; the meld it leaves behind may be invalid for the moment, because the table only has to be valid when the turn ends. Taking a card out of the middle of a run splits it into two runs (5♥ out of 3♥ 4♥ 5♥ 6♥ 7♥ leaves 3♥ 4♥ and 6♥ 7♥), because a run with a gap is no run.
   - **Single click** and drag → the **whole meld** is moved to the cursor position on the table.
 
 #### Draw from the stack
 
 The player clicks the card stack:
 
-- **Not drawn yet this turn** → a new card is added to the player's hand.
-- **Already drawn this turn** → nothing happens.
+- **Not drawn yet this turn and no card played** → the top card is added to the player's hand.
+- **Already drawn, or cards already played, or stack empty** → the stack button is disabled.
 
 #### Restore table
 
@@ -163,9 +179,9 @@ The player clicks **Restore table** → the table and the player's hand are rese
 When the player clicks **End turn**, the move is validated:
 
 1. **Has the player played at least one card from their hand?**
-   - No → **has the player drawn a card from the stack?** If not, the turn cannot end yet — every turn must consist of either playing a card or drawing one.
+   - No → **has the player drawn a card from the stack?** If not, the turn cannot end yet — every turn must consist of either playing a card or drawing one. Exception: when the stack is empty, ending the turn without either is a **pass**.
 2. **Are all cards on the table in a valid meld?**
-   - No → the player is asked to finish their move and the turn continues.
+   - No → the player is asked to finish their move ("every card on the table must be in a set or run of at least 3 cards") and the turn continues.
 3. Yes → the **table view is updated for all players**.
 4. **Does the player still have cards in their hand?**
    - Yes → the **next player becomes the current player** and a new turn starts.
@@ -173,9 +189,9 @@ When the player clicks **End turn**, the move is validated:
 
 ### 8. End of game
 
-1. The **winner is announced** to all players.
+1. The **winner is announced** to all players ("Anna won the game!"; after a full round of passes, the players with the fewest cards share the win). The final table stays visible behind the announcement.
 2. The **session code is removed** from the server.
-3. All players return to the **main screen**.
+3. **Back to main screen** returns to the main screen.
 
 ## Sessions and connections
 
@@ -195,12 +211,14 @@ When the player clicks **End turn**, the move is validated:
 | Change settings | "Number of decks" / "Starting hand size" fields | Host, lobby | Settings updated for all players |
 | Start game | "Start game" button | Host, lobby, ≥ 2 players, valid settings | Deal cards, host starts |
 | Leave | "Leave" / "Leave game" button | Always | Seat given up; session closed if the host leaves the lobby or < 2 players remain |
-| Play card | Drag card from hand onto table / meld | Current player | Card added as new meld or inserted into meld (if valid) |
+| Play card | Drag card from hand onto table / meld | Current player, nothing drawn this turn | Card added as new meld or inserted into meld (if it fits) |
 | Move meld | Click + drag meld card | Current player | Whole meld moves to new position |
-| Take card from meld | Double-click + drag meld card | Current player | Card detached from meld, dropped like a hand card |
-| Draw card | Click stack | Current player, once per turn | One card added to hand |
+| Move loose card | Drag a single card lying on the table | Current player | Card moves, or joins a meld (if it fits) |
+| Take card from meld | Double-click + drag meld card | Current player | Card detached from meld (a run splits), dropped like a hand card |
+| Draw card | Click stack | Current player, once per turn, no card played, stack not empty | One card added to hand |
 | Restore table | "Restore table" button | Current player | Table and hand reset to turn start (drawn card kept) |
-| End turn | "End turn" button | Current player, card played or drawn, table valid | Table synced, next player's turn or game end |
+| End turn | "End turn" button | Current player, card played or drawn (or stack empty: pass), table valid | Table shown to everybody, next player's turn or game end |
+| Sort hand | "Sort" button | Always | Hand sorted by suit or by rank |
 
 ## Getting started
 
@@ -224,7 +242,9 @@ Deployment (Cloudflare Worker + GitHub Pages) is described step by step in [ARCH
 | `client/` | static web app (HTML, CSS, ES modules, no build step), deployed to GitHub Pages |
 | `client/js/protocol.js` | protocol definitions shared by client and server |
 | `server/` | Cloudflare Worker and the `SessionRoom` Durable Object |
-| `server/src/game.js` | game rules (turn order now; game mechanics later) |
+| `client/js/rules.js` | card encoding, set/run validation and table geometry, shared by client and server |
+| `client/js/game-view.js` | game screen: table, hand, drag and drop |
+| `server/src/game.js` | game rules: dealing, turns, actions, end of game |
 | `.github/workflows/pages.yml` | GitHub Pages deployment |
 | `ARCHITECTURE.md` | technical documentation and setup guide |
 

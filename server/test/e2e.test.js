@@ -2,13 +2,14 @@
 // http://localhost:8787; override with WEBROMME_SERVER). Uses Node's built-in
 // fetch and WebSocket (Node >= 22).
 
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import {
   ClientMsg,
   CloseCode,
   CloseReason,
   ErrorCode,
+  GameAction,
   Phase,
   ServerMsg,
   generateSessionCode,
@@ -25,9 +26,15 @@ async function post(path, body, headers = {}) {
   return { status: res.status, body: await res.json() };
 }
 
+const clients = new Set();
+// Close every socket at the end, so a failed assertion cannot keep the test
+// process alive.
+after(() => clients.forEach((c) => c.ws.close()));
+
 /** Minimal client: queues incoming messages and lets tests await them. */
 class Client {
   constructor(code) {
+    clients.add(this);
     this.messages = [];
     this.waiters = [];
     this.ws = new WebSocket(`${BASE.replace(/^http/, "ws")}/api/sessions/${code}/ws`);
@@ -141,21 +148,61 @@ test("create, collide, join, sync settings, start, play", async () => {
 
   h.send(ClientMsg.START);
   const started = await g.type(ServerMsg.SESSION, (m) => m.session.phase === Phase.PLAYING);
-  assert.equal(started.session.game.currentPlayerId, host.body.playerId);
-  assert.deepEqual(started.session.game.turnOrder, [host.body.playerId, guest.body.playerId]);
-  await g.type(ServerMsg.GAME);
+  const hostId = host.body.playerId;
+  const guestId = guest.body.playerId;
+  assert.equal(started.session.game.currentPlayerId, hostId);
+  assert.deepEqual(started.session.game.turnOrder, [hostId, guestId]);
+  assert.equal(started.session.game.stackCount, 104 - 26);
+  assert.deepEqual(started.session.game.handCounts, { [hostId]: 13, [guestId]: 13 });
+  assert.deepEqual(started.session.game.table, []);
+  // Private views: own hand only; the working table only for the current player.
+  const guestView = (await g.type(ServerMsg.GAME)).game;
+  assert.equal(guestView.hand.length, 13);
+  assert.equal(guestView.table, undefined);
+  const hostView = (await h.type(ServerMsg.GAME)).game;
+  assert.equal(hostView.hand.length, 13);
+  assert.deepEqual(hostView.table, []);
+  assert.ok(!JSON.stringify(started).includes('"hands"'), "hands are never public");
 
   // Running sessions cannot be joined.
   const late = await post(`/api/sessions/${code}/players`, { name: "Late" });
   assert.equal(late.status, 409);
   assert.equal(late.body.error, ErrorCode.SESSION_PLAYING);
 
-  g.send(ClientMsg.ACTION, { action: { type: "draw" } });
+  g.send(ClientMsg.ACTION, { action: { type: GameAction.DRAW } });
   assert.equal((await g.type(ServerMsg.ERROR)).code, ErrorCode.NOT_YOUR_TURN);
-  h.send(ClientMsg.ACTION, { action: { type: "draw" }, ref: 7 });
-  const notImpl = await h.type(ServerMsg.ERROR);
-  assert.equal(notImpl.code, ErrorCode.NOT_IMPLEMENTED);
-  assert.equal(notImpl.ref, 7);
+  h.send(ClientMsg.ACTION, { action: { type: "bogus" }, ref: 7 });
+  const bad = await h.type(ServerMsg.ERROR);
+  assert.equal(bad.code, ErrorCode.BAD_ACTION);
+  assert.equal(bad.ref, 7);
+
+  // Host draws and ends the turn.
+  h.send(ClientMsg.ACTION, { action: { type: GameAction.DRAW } });
+  const drawn = await g.type(ServerMsg.SESSION, (m) => m.session.game?.stackCount === 77);
+  assert.equal(drawn.session.game.handCounts[hostId], 14);
+  assert.equal((await h.type(ServerMsg.GAME, (m) => m.game.hand.length === 14)).game.drawnCard !== null, true);
+  h.send(ClientMsg.ACTION, { action: { type: GameAction.DRAW } });
+  assert.equal((await h.type(ServerMsg.ERROR)).code, ErrorCode.ALREADY_DRAWN);
+  h.send(ClientMsg.ACTION, { action: { type: GameAction.END_TURN } });
+  await g.type(ServerMsg.SESSION, (m) => m.session.game?.currentPlayerId === guestId);
+
+  // Guest must play or draw; a single card is no valid meld; restore undoes it.
+  g.send(ClientMsg.ACTION, { action: { type: GameAction.END_TURN } });
+  assert.equal((await g.type(ServerMsg.ERROR)).code, ErrorCode.MUST_PLAY_OR_DRAW);
+  const myHand = (await g.type(ServerMsg.GAME, (m) => m.game.table !== undefined)).game.hand;
+  g.send(ClientMsg.ACTION, { action: { type: GameAction.PLAY, cardId: myHand[0], x: 200, y: 100 } });
+  const working = await g.type(ServerMsg.GAME, (m) => m.game.table?.length === 1);
+  assert.equal(working.game.hand.length, 12);
+  assert.equal(working.game.playedCount, 1);
+  // The host still sees the committed table and 13 cards for the guest.
+  const committed = await h.type(ServerMsg.SESSION, (m) => m.session.rev === working.rev);
+  assert.deepEqual(committed.session.game.table, []);
+  assert.equal(committed.session.game.handCounts[guestId], 13);
+  g.send(ClientMsg.ACTION, { action: { type: GameAction.END_TURN } });
+  assert.equal((await g.type(ServerMsg.ERROR)).code, ErrorCode.TABLE_INVALID);
+  g.send(ClientMsg.ACTION, { action: { type: GameAction.RESTORE } });
+  const restored = await g.type(ServerMsg.GAME, (m) => m.game.table?.length === 0);
+  assert.equal(restored.game.hand.length, 13);
 
   // Keep-alive is answered by the runtime.
   h.ws.send("ping");

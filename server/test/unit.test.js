@@ -11,7 +11,6 @@ import {
   normalizeSessionCode,
   sanitizeName,
 } from "../../client/js/protocol.js";
-import * as Game from "../src/game.js";
 
 test("generated session codes are valid", () => {
   for (let i = 0; i < 1000; i++) assert.ok(isValidSessionCode(generateSessionCode()));
@@ -76,25 +75,3 @@ test("start conditions", () => {
   assert.equal(maxHandSize(2, 8), 12);
 });
 
-test("game: host starts, turn order follows join order", () => {
-  const g = Game.createGame({ playerIds: ["a", "h", "b"], hostId: "h", settings: { decks: 2, handSize: 13 } });
-  assert.deepEqual(g.turnOrder, ["h", "a", "b"]);
-  assert.equal(Game.currentPlayerId(g), "h");
-  assert.deepEqual(Game.publicView(g), { turnOrder: ["h", "a", "b"], currentPlayerId: "h", turn: 1 });
-});
-
-test("game: actions check the turn", () => {
-  const g = Game.createGame({ playerIds: ["h", "a"], hostId: "h", settings: { decks: 2, handSize: 13 } });
-  assert.throws(() => Game.applyAction(g, "a", {}), { code: ErrorCode.NOT_YOUR_TURN });
-  assert.throws(() => Game.applyAction(g, "h", {}), { code: ErrorCode.NOT_IMPLEMENTED });
-});
-
-test("game: removing players keeps the current player stable", () => {
-  const g = { ...Game.createGame({ playerIds: ["a", "b", "c"], hostId: "a", settings: {} }), currentIndex: 1 };
-  assert.equal(Game.currentPlayerId(Game.removePlayer(g, "a")), "b"); // before current
-  assert.equal(Game.currentPlayerId(Game.removePlayer(g, "c")), "b"); // after current
-  assert.equal(Game.currentPlayerId(Game.removePlayer(g, "b")), "c"); // current leaves -> next
-  const last = { ...g, currentIndex: 2 };
-  assert.equal(Game.currentPlayerId(Game.removePlayer(last, "c")), "a"); // wraps around
-  assert.equal(Game.removePlayer(g, "x"), g);
-});

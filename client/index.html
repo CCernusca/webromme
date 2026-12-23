@@ -65,14 +65,43 @@
       </div>
     </section>
 
-    <!-- Game view (placeholder until the game mechanics exist) -->
-    <section data-screen="game" class="card" hidden>
-      <h2>Game <span id="game-code" class="muted"></span></h2>
-      <p>Turn <strong id="game-turn"></strong> · current player: <strong id="game-current"></strong></p>
-      <ul id="game-players" class="players"></ul>
-      <p class="hint">The game table is not implemented yet.</p>
+    <!-- Game view -->
+    <section data-screen="game" class="game" hidden>
+      <div class="game-bar">
+        <ul id="game-players" class="game-players"></ul>
+        <span class="muted">Turn <strong id="game-turn"></strong></span>
+      </div>
+
+      <div class="game-controls">
+        <button id="stack-button" class="stack" title="Draw a card from the stack">
+          <span class="stack-cards" aria-hidden="true"></span>
+          Stack <strong id="stack-count"></strong>
+        </button>
+        <button id="restore-button" title="Reset table and hand to the start of your turn">Restore table</button>
+        <button id="end-turn-button" class="primary">End turn</button>
+        <p id="game-status" class="hint game-status"></p>
+      </div>
+
+      <div id="table-wrap" class="table-wrap">
+        <div id="table" class="table" aria-label="Game table"></div>
+      </div>
+
+      <div class="hand-bar">
+        <h2>Your hand</h2>
+        <button id="sort-button" class="small">Sort: suit</button>
+      </div>
+      <div id="hand" class="hand" aria-label="Your hand"></div>
+
       <div class="row">
         <button id="game-leave-button">Leave game</button>
+      </div>
+
+      <div id="game-over" class="game-over" role="dialog" aria-modal="true" hidden>
+        <div class="card">
+          <h2>Game over</h2>
+          <p id="game-over-text"></p>
+          <button id="game-over-button" class="primary">Back to main screen</button>
+        </div>
       </div>
     </section>
   </main>

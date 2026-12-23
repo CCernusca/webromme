@@ -130,6 +130,19 @@ export function checkStartConditions(settings, playerCount) {
 // Messages
 // ---------------------------------------------------------------------------
 
+/** Game actions, sent as { type: ClientMsg.ACTION, action: { type, ... } }. */
+export const GameAction = Object.freeze({
+  // hand card -> table: { cardId, meldId, index } into a meld, or { cardId, x, y } as a new meld
+  PLAY: "play",
+  // table card -> elsewhere: same targets as PLAY; the card is taken out of its meld
+  MOVE_CARD: "moveCard",
+  // move a whole meld: { meldId, x, y }
+  MOVE_MELD: "moveMeld",
+  DRAW: "draw", // {}
+  RESTORE: "restore", // {} reset table and hand to the start of the turn (drawn card kept)
+  END_TURN: "endTurn", // {}
+});
+
 /** Session lifecycle phases. */
 export const Phase = Object.freeze({
   LOBBY: "lobby",
@@ -172,6 +185,16 @@ export const ErrorCode = Object.freeze({
   SETTINGS_DO_NOT_WORK_OUT: "SETTINGS_DO_NOT_WORK_OUT",
   NOT_YOUR_TURN: "NOT_YOUR_TURN",
   NOT_IMPLEMENTED: "NOT_IMPLEMENTED",
+  BAD_ACTION: "BAD_ACTION",
+  CARD_NOT_IN_HAND: "CARD_NOT_IN_HAND",
+  CARD_NOT_ON_TABLE: "CARD_NOT_ON_TABLE",
+  MELD_NOT_FOUND: "MELD_NOT_FOUND",
+  CARD_DOES_NOT_FIT: "CARD_DOES_NOT_FIT",
+  ALREADY_DRAWN: "ALREADY_DRAWN",
+  ALREADY_PLAYED: "ALREADY_PLAYED",
+  STACK_EMPTY: "STACK_EMPTY",
+  MUST_PLAY_OR_DRAW: "MUST_PLAY_OR_DRAW",
+  TABLE_INVALID: "TABLE_INVALID",
   FORBIDDEN_ORIGIN: "FORBIDDEN_ORIGIN",
   INTERNAL: "INTERNAL",
 });
@@ -194,6 +217,16 @@ export const ErrorText = Object.freeze({
   SETTINGS_DO_NOT_WORK_OUT: "There are not enough cards for that many players and that hand size.",
   NOT_YOUR_TURN: "It is not your turn.",
   NOT_IMPLEMENTED: "That is not implemented yet.",
+  BAD_ACTION: "That move is not possible.",
+  CARD_NOT_IN_HAND: "That card is not in your hand.",
+  CARD_NOT_ON_TABLE: "That card is not on the table.",
+  MELD_NOT_FOUND: "That meld does not exist any more.",
+  CARD_DOES_NOT_FIT: "That card does not fit there.",
+  ALREADY_DRAWN: "You have already drawn a card this turn. Finish your move or end your turn.",
+  ALREADY_PLAYED: "You have already played cards this turn. Restore the table to draw instead.",
+  STACK_EMPTY: "The stack is empty.",
+  MUST_PLAY_OR_DRAW: "Play at least one card from your hand or draw a card first.",
+  TABLE_INVALID: "Please finish your move: every card on the table must be in a set or run of at least 3 cards.",
   FORBIDDEN_ORIGIN: "This site is not allowed to use the server.",
   INTERNAL: "Something went wrong on the server.",
 });

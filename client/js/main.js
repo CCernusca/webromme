@@ -5,6 +5,7 @@
 // client always shows the same, server-confirmed state.
 
 import { hostSession, joinSession, SessionConnection, ApiError } from "./net.js";
+import { createGameView } from "./game-view.js";
 import {
   ClientMsg,
   Phase,
@@ -26,6 +27,11 @@ const NAME_KEY = "webromme.name"; // localStorage: last used name
 
 const $ = (id) => document.getElementById(id);
 
+const gameView = createGameView({
+  send: (type, payload) => state.connection?.send(type, payload) ?? false,
+  notify: (text) => notify(text),
+});
+
 const state = {
   connection: null,
   you: null,
@@ -39,12 +45,18 @@ const state = {
 
 function showScreen(name) {
   for (const el of document.querySelectorAll("[data-screen]")) el.hidden = el.dataset.screen !== name;
+  document.querySelector("main").classList.toggle("wide", name === "game");
 }
+
+const NOTICE_MS = 6000;
+let noticeTimer = null;
 
 function notify(text) {
   const el = $("notice");
   el.textContent = text;
   el.hidden = !text;
+  clearTimeout(noticeTimer);
+  if (text) noticeTimer = setTimeout(() => (el.hidden = true), NOTICE_MS);
 }
 
 function errorText(code) {
@@ -98,19 +110,34 @@ function connect(seat) {
     state.game = e.detail.game;
     render();
   });
-  conn.addEventListener("error", (e) => notify(e.detail.message ?? errorText(e.detail.code)));
+  conn.addEventListener("error", (e) => {
+    notify(e.detail.message ?? errorText(e.detail.code));
+    gameView.reject();
+  });
   conn.addEventListener("closed", (e) => {
     const d = e.detail;
+    if (d.reason === CloseReason.GAME_OVER && state.session) {
+      // Stay on the final table and announce the winner; the session is
+      // already gone on the server.
+      state.connection?.stop();
+      sessionStorage.removeItem(SEAT_KEY);
+      renderStatus(null);
+      gameView.showGameOver(winnerText(d.winnerIds ?? []));
+      return;
+    }
     let text = CLOSED_TEXT[d.reason] ?? ErrorText[d.reason] ?? "";
     if (d.code === CloseCode.INVALID_TOKEN) text = errorText("INVALID_TOKEN");
     if (d.code === CloseCode.REPLACED) text = "You opened this session in another tab.";
-    if (d.reason === CloseReason.GAME_OVER && d.winnerId) {
-      const winner = state.session?.players.find((p) => p.id === d.winnerId);
-      text = `${winner?.name ?? "Someone"} won the game!`;
-    }
     resetToMain(text);
   });
   conn.connect();
+}
+
+function winnerText(winnerIds) {
+  const names = winnerIds.map((id) => state.session.players.find((p) => p.id === id)?.name ?? "?");
+  const you = winnerIds.includes(state.you);
+  if (names.length === 1) return you ? "You won the game!" : `${names[0]} won the game!`;
+  return `The stack ran out and nobody could play. Fewest cards: ${names.join(", ")} – a shared win.`;
 }
 
 function leave() {
@@ -122,6 +149,7 @@ function resetToMain(text) {
   state.connection?.stop();
   state.connection = null;
   state.you = state.session = state.game = null;
+  gameView.reset();
   sessionStorage.removeItem(SEAT_KEY);
   renderStatus(null);
   showScreen("main");
@@ -191,13 +219,7 @@ function renderLobby(s) {
 
 function renderGame(s) {
   showScreen("game");
-  const g = s.game;
-  const byId = new Map(s.players.map((p) => [p.id, p]));
-  $("game-code").textContent = s.code;
-  $("game-turn").textContent = g.turn;
-  $("game-current").textContent = byId.get(g.currentPlayerId)?.name ?? "?";
-  // Show players in turn order.
-  renderPlayers($("game-players"), { ...s, players: g.turnOrder.map((id) => byId.get(id)).filter(Boolean) }, g.currentPlayerId);
+  gameView.render({ session: s, game: state.game, you: state.you });
 }
 
 // ---------------------------------------------------------------------------
@@ -263,6 +285,7 @@ $("start-button").addEventListener("click", () => {
 
 $("lobby-leave-button").addEventListener("click", leave);
 $("game-leave-button").addEventListener("click", leave);
+$("game-over-button").addEventListener("click", () => resetToMain(""));
 
 // ---------------------------------------------------------------------------
 // Start-up: resume a seat after a page reload, otherwise show the main screen
